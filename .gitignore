@@ -1,0 +1,4 @@
+node_modules/
+__pycache__/
+santiago-bernabeu/scripts/stadium/out/
+.DS_Store

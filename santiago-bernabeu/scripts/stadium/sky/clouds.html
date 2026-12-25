@@ -1,0 +1,216 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Cloud renderer</title>
+<!-- Renders the skies: real volumes of cloud marched through in front of the clear skies of sky_air.py.
+     Driven by clouds.mjs, which also collects the pictures. -->
+<canvas id="c" width="16" height="16"></canvas>
+<script>
+const NOISE = `
+  uvec3 pcg(uvec3 v) {
+    v = v * 1664525u + 1013904223u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    v ^= v >> 16u;
+    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+    return v;
+  }
+  vec3 rnd3(ivec3 p, int n) { return vec3(pcg(uvec3(((p % n) + n) % n) + 17u)) / 4294967295.0; }
+  float worley(vec3 p, int n) {
+    vec3 q = p * float(n); ivec3 i = ivec3(floor(q)); vec3 f = fract(q); float d = 1e9;
+    for (int z = -1; z <= 1; z++) for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+      ivec3 o = ivec3(x, y, z); vec3 r = vec3(o) + rnd3(i + o, n) - f; d = min(d, dot(r, r));
+    }
+    return 1.0 - clamp(sqrt(d), 0.0, 1.0);
+  }
+  float perlin(vec3 p, int n) {
+    vec3 q = p * float(n); ivec3 i = ivec3(floor(q)); vec3 f = fract(q), u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float v[8];
+    for (int k = 0; k < 8; k++) { ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2); v[k] = dot(normalize(rnd3(i + o, n) * 2.0 - 1.0 + 1e-5), f - vec3(o)); }
+    return mix(mix(mix(v[0], v[1], u.x), mix(v[2], v[3], u.x), u.y), mix(mix(v[4], v[5], u.x), mix(v[6], v[7], u.x), u.y), u.z);
+  }
+  float perlinFbm(vec3 p, int n) { float a = 1.0, s = 0.0, t = 0.0; for (int k = 0; k < 6; k++) { s += a * perlin(p, n); t += a; a *= 0.55; n *= 2; } return s / t * 1.7; }
+  float worleyFbm(vec3 p, int n) { return worley(p, n) * 0.625 + worley(p, n * 2) * 0.25 + worley(p, n * 4) * 0.125; }
+  float remap(float v, float a, float b, float c, float d) { return c + (clamp(v, min(a, b), max(a, b)) - a) / (b - a) * (d - c); }
+`
+const SHAPE = `#version 300 es
+  precision highp float; precision highp int; uniform float uZ; uniform int uKind; uniform vec2 uRes; out vec4 o;
+  ${NOISE}
+  void main() {
+    vec3 p = vec3(gl_FragCoord.xy / uRes, uZ);
+    if (uKind == 0) {
+      float w = worleyFbm(p, 4);
+      float pf = perlinFbm(p, 4) * 0.5 + 0.5;
+      o = vec4(remap(pf, w - 1.0, 1.0, 0.0, 1.0), worleyFbm(p, 6), worleyFbm(p, 12), 1.0);
+    } else {
+      // Curling edges: the detail noise is bent by a flow
+      vec3 q = p + 0.06 * vec3(perlin(p + 0.3, 4), perlin(p.yzx + 0.6, 4), perlin(p.zxy + 0.9, 4));
+      o = vec4(worleyFbm(q, 3), worleyFbm(q, 6), worleyFbm(q, 12), 1.0);
+    }
+  }`
+const CLOUD = `#version 300 es
+  precision highp float; precision highp int; precision highp sampler3D;
+  out vec4 o;
+  uniform sampler3D uShape, uDetail; uniform sampler2D uAir;
+  uniform vec2 uRes; uniform vec4 uTile; uniform float uSample;
+  uniform vec3 uSun, uSunLight, uSkyLight, uGroundLight, uGlow; // directions and light of everything that shines on the cloud
+  uniform float uCover, uDense, uBase, uTop, uSeed, uCirrus, uSoft, uStars, uFar, uKindMix, uGlowEdge;
+  uniform vec3 uMoon; uniform float uMoonLight;
+  const float PI = 3.14159265, R = 6360000.0;
+  ${NOISE}
+  float hash(vec2 p) { return float(pcg(uvec3(uvec2(p), uint(uSample) + 7u)).x) / 4294967295.0; }
+  vec2 hit(vec3 ro, vec3 rd, float r) { float b = dot(ro, rd), c = dot(ro, ro) - r * r, h = b * b - c; if (h < 0.0) return vec2(-1); h = sqrt(h); return vec2(-b - h, -b + h); }
+  float n2(vec2 p) { return texture(uShape, vec3(p, uSeed)).r; }
+  // Height inside the layer, 0..1
+  float level(vec3 p) { return (length(p) - R - uBase) / (uTop - uBase); }
+  float cloud(vec3 p, float h, bool fine) {
+    if (h <= 0.0 || h >= 1.0) return 0.0;
+    vec3 q = vec3(p.x, p.y - R, p.z) + vec3(uSeed * 91000.0, 0.0, uSeed * 37000.0);
+    q.xz += h * vec2(420.0, 160.0); // wind leans the tops
+    // Where the weather makes clouds, and how tall each grows
+    float map = texture(uShape, vec3(q.xz / 43000.0, 0.31 + uSeed)).r * 0.62 + texture(uShape, vec3(q.zx / 17000.0, 0.71)).r * 0.38;
+    float cover = clamp((map - (1.0 - uCover)) / (0.30 + uSoft), 0.0, 1.0);
+    if (cover <= 0.0) return 0.0;
+    float tall = mix(0.25 + 0.75 * cover, 1.0, uKindMix);
+    float foot = smoothstep(0.0, 0.07, h), head = 1.0 - smoothstep(tall * 0.35, tall, h);
+    vec4 s = texture(uShape, q / vec3(5200.0, 4300.0, 5200.0));
+    float base = remap(s.r, (1.0 - (s.g * 0.7 + s.b * 0.3)) * 0.55, 1.0, 0.0, 1.0);
+    float d = remap(base * foot * head, 1.0 - cover * 0.86, 1.0, 0.0, 1.0);
+    if (d <= 0.0) return 0.0;
+    if (fine) {
+      vec3 e = texture(uDetail, q / 780.0).rgb, e2 = texture(uDetail, q / 233.0 + 0.37).rgb;
+      float w = dot(e, vec3(0.625, 0.25, 0.125)) * 0.72 + dot(e2, vec3(0.625, 0.25, 0.125)) * 0.28;
+      w = mix(1.0 - w, w, clamp(h * 4.0, 0.0, 1.0));
+      d = remap(d, w * 0.38 * (1.0 - uKindMix * 0.5), 1.0, 0.0, 1.0);
+    }
+    return d * uDense * mix(0.55 + 0.9 * h, 1.0, uKindMix);
+  }
+  float hg(float c, float g) { return (1.0 - g * g) / (4.0 * PI * pow(1.0 + g * g - 2.0 * g * c, 1.5)); }
+  float toward(vec3 p, vec3 dir, float reach) {
+    float sum = 0.0, t = 0.0, last = 0.0;
+    for (int k = 1; k <= 12; k++) {
+      float f = float(k) / 12.0; t = reach * f * f; float mid = (t + last) * 0.5;
+      vec3 q = p + dir * mid; float h = level(q); if (h > 1.0) break;
+      sum += cloud(q, h, k < 7) * (t - last); last = t;
+    }
+    return sum;
+  }
+  vec3 air(vec3 d) { return textureLod(uAir, vec2(0.5 - atan(d.z, d.x) / (2.0 * PI), asin(clamp(d.y, -1.0, 1.0)) / PI + 0.5), 0.0).rgb; }
+  void main() {
+    // Rows run from the horizon to straight up
+    vec2 at = (gl_FragCoord.xy + uTile.xy + vec2(hash(gl_FragCoord.xy + uTile.xy), hash(gl_FragCoord.yx + uTile.yx + 9.0))) / uRes;
+    float lon = (0.5 - at.x) * 2.0 * PI, lat = at.y * 0.5 * PI;
+    // x and z here are Blender's x and y
+    vec3 rd = vec3(cos(lat) * cos(lon), sin(lat), cos(lat) * sin(lon));
+    vec3 sky = air(vec3(rd.x, max(rd.y, 0.004), rd.z));
+    vec3 ro = vec3(0.0, R + 650.0 * 0.0 + 2.0, 0.0);
+    float mu = dot(rd, uSun);
+
+    if (uStars > 0.0) {
+      vec3 c = rd * 210.0; ivec3 i = ivec3(floor(c)); vec3 r = vec3(pcg(uvec3(i + 1000))) / 4294967295.0;
+      float d = length(fract(c) - 0.25 - r * 0.5), b = pow(fract(r.x * 7.3 + r.y), 22.0);
+      sky += uStars * b * smoothstep(0.16, 0.0, d) * mix(vec3(1.0, 0.82, 0.65), vec3(0.72, 0.84, 1.0), r.z) * smoothstep(0.02, 0.4, rd.y);
+      float m = acos(clamp(dot(rd, uMoon), -1.0, 1.0));
+      vec3 mx = normalize(cross(uMoon, vec3(0, 1, 0))), my = cross(mx, uMoon); vec2 mp = vec2(dot(rd, mx), dot(rd, my)) / 0.0075;
+      float disc = smoothstep(1.0, 0.93, length(mp));
+      float seas = 0.62 + 0.38 * smoothstep(0.35, 0.65, n2(mp * 0.11 + 0.2)), lit = smoothstep(-0.15, 0.35, mp.x * 0.75 + mp.y * 0.35 + 0.42);
+      sky += uMoonLight * (disc * seas * lit * vec3(1.0, 0.96, 0.88) * 1.6 + vec3(0.6, 0.7, 0.9) * (0.05 * exp(-m * 26.0) + 0.012 * exp(-m * 7.0)));
+    }
+
+    // High ice cloud: a thin sheet drawn out by the wind
+    if (uCirrus > 0.0) {
+      vec2 t = hit(ro, rd, R + 9000.0); vec3 p = ro + rd * t.y; vec2 q = p.xz / 1000.0;
+      vec2 w = vec2(n2(q / 61.0 + uSeed), n2(q.yx / 53.0 + 0.4)) - 0.5;
+      vec2 dir = vec2(q.x * 0.86 + q.y * 0.5, -q.x * 0.5 + q.y * 0.86) + w * 3.2;
+      float a = n2(dir / vec2(88.0, 21.0)) * 0.5 + n2(dir / vec2(39.0, 6.5) + 0.2) * 0.3 + n2(dir / vec2(17.0, 2.1) + 0.7) * 0.2;
+      float patchy = smoothstep(0.50, 0.80, n2(q / 140.0 + 0.13));
+      float c = pow(clamp((a - 0.44) / 0.42, 0.0, 1.0), 1.5) * patchy * uCirrus * smoothstep(0.03, 0.22, rd.y);
+      float ph = mix(hg(mu, 0.72), 1.0 / (4.0 * PI), 0.45) * 4.0 * PI;
+      vec3 lit = uSunLight * 0.055 * ph + uSkyLight * 0.55 + uGlow * pow(max(dot(rd, normalize(vec3(uSun.x, 0.1, uSun.z))), 0.0), 2.0);
+      sky = mix(sky, lit, c * 0.8);
+    }
+
+    vec2 a = hit(ro, rd, R + uBase), b = hit(ro, rd, R + uTop);
+    float t0 = a.y, t1 = min(b.y, uFar); vec3 col = vec3(0.0); float T = 1.0, seen = 0.0, weight = 0.0;
+    if (t0 < uFar && uCover > 0.0) {
+      const int N = 320; float dt = (t1 - t0) / float(N); dt = min(dt, 90.0); float t = t0 + dt * hash(gl_FragCoord.xy + uTile.xy + 31.0);
+      float phase[4];
+      float gg = 1.0; for (int k = 0; k < 4; k++) { phase[k] = mix(hg(mu, 0.80 * gg), hg(mu, -0.18 * gg), 0.38); gg *= 0.55; }
+      int empty = 0;
+      for (int k = 0; k < 900; k++) {
+        if (t > t1 || T < 0.004) break;
+        vec3 p = ro + rd * t; float h = level(p); float d = cloud(p, h, false);
+        if (d <= 0.0) { empty++; t += empty > 6 ? dt * 2.2 : dt; continue; }
+        if (empty > 6) { t -= dt * 1.6; empty = 0; continue; }
+        empty = 0; d = cloud(p, h, true);
+        if (d > 0.0) {
+          float od = toward(p, uSun, 2600.0);
+          float up = toward(p, normalize(vec3(0.15, 1.0, 0.1)), 1500.0);
+          // Light that has been scattered several times: each order goes further and spreads wider
+          vec3 sun = vec3(0.0); float ea = 1.0, sc = 1.0;
+          for (int m = 0; m < 4; m++) { sun += uSunLight * sc * phase[m] * exp(-od * ea); ea *= 0.36; sc *= 0.62; }
+          vec3 amb = uSkyLight * (0.30 + 0.70 * exp(-up * 0.22)) * mix(0.55, 1.0, h) + uGroundLight * (1.0 - h) * (1.0 - h) * exp(-h * (uTop - uBase) * d * 0.05) ;
+          vec3 side = uGlow * pow(max(dot(rd, normalize(vec3(uSun.x, 0.02, uSun.z))) * 0.5 + 0.5, 0.0), 3.0) * exp(-od * uGlowEdge);
+          vec3 src = (sun + (amb + side) / (4.0 * PI) * 1.15);
+          float step_ = exp(-d * dt);
+          col += T * src * (1.0 - step_); seen += T * (1.0 - step_) * t; weight += T * (1.0 - step_);
+          T *= step_;
+        }
+        t += dt;
+      }
+    }
+    float dist = weight > 0.0 ? seen / weight : 0.0;
+    // Air between here and the cloud
+    float clear = exp(-dist / 24000.0) ;
+    float fade = 1.0 - smoothstep(uFar * 0.45, uFar, dist);
+    col = mix(sky * (1.0 - T), col, clear * fade);
+    o = vec4(col + sky * T, 1.0);
+  }`
+const gl = document.getElementById('c').getContext('webgl2', { powerPreference: 'high-performance' })
+gl.getExtension('EXT_color_buffer_float'); gl.getExtension('OES_texture_float_linear'); gl.getExtension('EXT_float_blend')
+const VS = `#version 300 es
+  void main() { gl_Position = vec4(vec2(gl_VertexID == 1 ? 3 : -1, gl_VertexID == 2 ? 3 : -1), 0, 1); }`
+function program(fs) {
+  const p = gl.createProgram()
+  for (const [t, s] of [[gl.VERTEX_SHADER, VS], [gl.FRAGMENT_SHADER, fs]]) { const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x); if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(x)); gl.attachShader(p, x) }
+  gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p))
+  return p
+}
+const fb = gl.createFramebuffer()
+function volume(n, kind) {
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_3D, t); const levels = Math.log2(n) + 1
+  gl.texStorage3D(gl.TEXTURE_3D, levels, gl.RGBA16F, n, n, n)
+  const p = program(SHAPE); gl.useProgram(p); gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.viewport(0, 0, n, n)
+  gl.uniform1i(gl.getUniformLocation(p, 'uKind'), kind); gl.uniform2f(gl.getUniformLocation(p, 'uRes'), n, n)
+  for (let z = 0; z < n; z++) { gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, t, 0, z); gl.uniform1f(gl.getUniformLocation(p, 'uZ'), (z + 0.5) / n); gl.drawArrays(gl.TRIANGLES, 0, 3) }
+  gl.generateMipmap(gl.TEXTURE_3D); gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR)
+  return t
+}
+let shape, detail, cloud
+async function render(job) {
+  if (!cloud) { shape = volume(128, 0); detail = volume(64, 1); cloud = program(CLOUD) }
+  const raw = new Float32Array(await (await fetch(`/sky/${job.air}`)).arrayBuffer())
+  const air = gl.createTexture(); gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, air)
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB32F, 2048, 1024, 0, gl.RGB, gl.FLOAT, raw)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_3D, shape); gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_3D, detail)
+  gl.useProgram(cloud); const u = n => gl.getUniformLocation(cloud, n)
+  gl.uniform1i(u('uShape'), 0); gl.uniform1i(u('uDetail'), 1); gl.uniform1i(u('uAir'), 2)
+  for (const [k, v] of Object.entries(job.uniforms)) Array.isArray(v) ? gl.uniform3f(u(k), ...v) : gl.uniform1f(u(k), v)
+  const [w, h] = job.size, S = 256; gl.uniform2f(u('uRes'), w, h)
+  const out = new Float32Array(w * h * 3), tile = new Float32Array(S * S * 4)
+  const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, t); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, S, S)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0); gl.viewport(0, 0, S, S)
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE)
+  for (let y = 0; y < h; y += S) for (let x = 0; x < w; x += S) {
+    gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); gl.uniform4f(u('uTile'), x, y, 0, 0)
+    for (let s = 0; s < job.spp; s++) { gl.uniform1f(u('uSample'), s); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.flush() }
+    gl.readPixels(0, 0, S, S, gl.RGBA, gl.FLOAT, tile)
+    for (let j = 0; j < S && y + j < h; j++) for (let i = 0; i < S && x + i < w; i++) for (let c = 0; c < 3; c++) out[((y + j) * w + x + i) * 3 + c] = tile[(j * S + i) * 4 + c] / job.spp
+    await new Promise(r => setTimeout(r))
+  }
+  gl.disable(gl.BLEND); gl.deleteTexture(t); gl.deleteTexture(air)
+  await fetch(`/save/${job.name}`, { method: 'POST', body: out })
+  return gl.getError()
+}
+window.render = render
+window.ready = true
+</script>
